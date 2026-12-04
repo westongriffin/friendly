@@ -1244,6 +1244,7 @@ function render() {
   withInputKept(renderNow); restoreKept();
   if (openKeys.size) document.querySelectorAll("#app details").forEach(d => { if (openKeys.has(detailsKey(d))) d.open = true; });
   try { syncBadge(); } catch {}
+  try { watchCovers(); } catch {}
   const fzMs = performance.now() - fzT0; if (fzMs > 40) fz.add(`redraw ${(S.route && S.route.name) || "?"} ${Math.round(fzMs)}ms${S._bgRender ? " (background)" : ""}`);
 }
 const detailsKey = d => d.id || (location.hash.split("?")[0] + "|" + ((d.querySelector("summary") || {}).textContent || "").trim());
@@ -2958,7 +2959,7 @@ function matchFriends(names, extra) {
 const CURATE_LABEL = "Curate";
 const CURATE_FILTERS = [["weekend", "This weekend"], ["tonight", "Tonight"], ["late", "Late night"], ["date", "Date night"], ["group", "Group of 6+"], ["cheap", "Under $40"], ["family", "Family"], ["tickets", "🎟️ Tickets"]];
 const CURATE_LEADS = { tickets: "Real tickets, straight from Ticketmaster. Grab them, or start a pitch-in so everyone chips in.", weekend: "A few nights worth leaving the house for this weekend. Tap one and I'll set it up.", tonight: "Short notice, still good.", date: "For just the two of you.", group: "Big group? These places handle it.", cheap: "Good nights that won't hurt.", family: "Kid-friendly, and you'll like it too." };
-let curFilter = "weekend", curSub = null, curCoverSub = null, curKey = "";
+let curFilter = "weekend", curSub = null, curCoverSub = null, curKey = "", curAskedAt = 0;
 const cityKeyOf = c => String(c || "").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 60);
 const pad2 = n => String(n).padStart(2, "0");
 const addDays = (ymd, n) => { const [y, m, d] = ymd.split("-").map(Number); const x = new Date(y, m - 1, d + n); return x.getFullYear() + "-" + pad2(x.getMonth() + 1) + "-" + pad2(x.getDate()); };
@@ -2977,27 +2978,34 @@ async function saveMiles(v) {
 // Subscribe to the city's cached nights; ask the server to build them if there are none for today yet.
 function ensureCurated() {
   const city = (S.profile && S.profile.city || "").trim(), miles = myMiles(), key = curatedKey(city, miles); if (!key) return;
+  stampCitySeen(key);   // on every draw, not only on a new subscription: a page that stays loaded for days still counts as seen (the stamp itself writes once a day)
   if (curKey === key && curSub) return;
-  if (curSub) curSub(); if (curCoverSub) curCoverSub(); curKey = key; S.curCovers = {}; S._curBuilding = false; S._curError = "";
-  stampCitySeen(key);
+  if (curSub) curSub(); if (curCoverSub) curCoverSub(); curKey = key; S.curCovers = {}; S._curBuilding = false; S._curError = ""; curAskedAt = 0;
   // Show the last nights this phone saw right away; the live copy replaces them when it arrives.
   S.curated = null; try { const c = JSON.parse(LS.get("friendlyCurated:" + key) || "null"); if (c && c.nights) S.curated = c; } catch {}
 
-  curSub = onSnapshot(doc(db, "curated", key), snap => {
+  curSub = onSnapshot(doc(db, "curated", key), { includeMetadataChanges: true }, snap => {   // metadata too: the callback runs again when the server confirms a copy this phone already had
     const d = snap.exists() ? snap.data() : null;   // just the nights and which covers exist; the images load separately
     if (!d && snap.metadata.fromCache && S.curated) return;               // no local copy yet; keep showing the saved one
     S.curated = d; if (d) try { LS.set("friendlyCurated:" + key, JSON.stringify(d)); } catch {}
-    if ((!d || (d.forDate || "") < addDays(todayStr(), -1) || (d.v || 1) < 4) && !S._curBuilding && !isDemo()) {   // v3 = four per filter, de-duplicated
+    // Stale = built more than 26 hours ago. A city in the nightly run is never that old; one nobody opened for a few days
+    // drops out of the run, and whoever comes back gets a fresh look here. Only the server's answer counts: the copy
+    // saved on this phone is yesterday's by definition and says nothing about what the nightly run did since. The
+    // server hands back anything built in the last 26 hours without searching, and one ask per ten minutes is plenty.
+    const live = !snap.metadata.fromCache;
+    if (live && (!d || (d.updatedAt || 0) < Date.now() - 26 * 36e5 || (d.v || 1) < 4) && !S._curBuilding && !isDemo() && Date.now() - curAskedAt > 600e3) {
+      curAskedAt = Date.now();
       S._curBuilding = true;
       S._curPhase = "starting";
-      requestViaFirestore("planRequests", { mode: "curate-city", city, miles, ...nowCtx() }, 280000, d => { if (d.phase && d.phase !== S._curPhase) { S._curPhase = d.phase; render(); } }).then(() => { S._curBuilding = false; }).catch(e => { S._curBuilding = false; S._curError = e.message; render(); });
+      requestViaFirestore("planRequests", { mode: "curate-city", city, miles, ...nowCtx() }, 280000, d => { if (d.phase && d.phase !== S._curPhase) { S._curPhase = d.phase; render(); } }).then(() => { S._curBuilding = false; render(); }).catch(e => { S._curBuilding = false; S._curError = e.message; render(); });
     }
     render();
   }, err => { S._curError = err.message; render(); });
 }
 // Painted covers are served one image at a time (cached by the phone) instead of riding along with the nights list.
-// Covers are painted on request: the nights on screen without one are asked for (once per session each), and
-// the live curated doc brings the new ids back as they're painted.
+// Covers are painted on request: a night without one is asked for when its card or tile comes on screen (once per
+// session each), and the live curated doc brings the new ids back as they're painted. A card nobody scrolls to is
+// never painted. Cards and tiles that want a cover carry data-want; watchCovers() runs after every redraw.
 let wantTimer = 0; const wantQueue = new Set(), wantSent = new Set();
 function wantCovers(nights) {
   if (isDemo() || !curKey) return;
@@ -3006,6 +3014,18 @@ function wantCovers(nights) {
   if (!wantQueue.size || wantTimer) return;
   wantTimer = setTimeout(() => { const ids = [...wantQueue].slice(0, 30); wantQueue.clear(); wantTimer = 0;
     setDoc(doc(db, "coverWants", curKey), { ids: arrayUnion(...ids), at: Date.now() }, { merge: true }).catch(e => console.warn("cover wants:", e.message)); }, 400);
+}
+let wantIO = null, wantTileIO = null;
+function watchCovers() {
+  if (wantIO) { wantIO.disconnect(); wantTileIO.disconnect(); }
+  const els = document.querySelectorAll("[data-want]"); if (!els.length || isDemo()) return;
+  if (!("IntersectionObserver" in window)) { wantCovers([...els].slice(0, 4).map(x => ({ coverId: x.dataset.want }))); return; }   // very old phones: the first few, as before
+  if (!wantIO) {
+    const ask = io => es => { const seen = es.filter(x => x.isIntersecting); seen.forEach(x => io().unobserve(x.target)); if (seen.length) wantCovers(seen.map(x => ({ coverId: x.target.dataset.want }))); };
+    wantIO = new IntersectionObserver(ask(() => wantIO), { rootMargin: "0px 0px 420px 0px" });   // a Curate card: on screen, or the next one down (its photo is under way before you reach it)
+    wantTileIO = new IntersectionObserver(ask(() => wantTileIO), { threshold: 0.5 });             // a tile in the Home picks tray: at least half of it showing
+  }
+  els.forEach(x => (x.classList.contains("cur-pick") ? wantTileIO : wantIO).observe(x));
 }
 // Once a day per phone: this city still has someone looking, so the nightly refresh keeps it.
 function stampCitySeen(key) {
@@ -3044,13 +3064,13 @@ function wireNightList(root, nights, pre, state, repaint) {
   root.querySelectorAll(`[data-nback="${pre}"]`).forEach(a => a.onclick = () => { state.open = null; repaint(); });
   wireNightCards(root);
 }
-function nightCardHtml(n, id) {
+function nightCardHtml(n, id, want) {   // want: a Curate pick, so its cover is painted when the card comes on screen
   n = mergeNightStops(n);
   S._nightById = S._nightById || {}; S._nightById[id] = n;
   const eat = n.stops.find(x => x.kind === "eat"), main = n.stops.find(x => x.kind === "do") || n.stops[0], tix = n.ticketUrl || (n.stops.find(x => x.kind === "do" && x.url) || {}).url;
   const th = themeOf(n.theme || "midnight"), cover = coverUrl(n) || n.img || "", t = n.ticket, f = (eat || main || {}).facts;
   const price = t && t.min ? `from $${t.min}${t.max && t.max !== t.min ? ` to $${t.max}` : ""}` : "";
-  return `<div class="card night t-${esc(th.id)} ${cover ? "has-cover" : ""}" data-nk="${esc(nightKey(n))}">
+  return `<div class="card night t-${esc(th.id)} ${cover ? "has-cover" : ""}" data-nk="${esc(nightKey(n))}"${want && !cover && n.coverId ? ` data-want="${esc(n.coverId)}"` : ""}>
     <div class="night-head" style="--th-ink:${cover ? "#fff" : esc(th.ink)};font-family:${esc(th.font)},system-ui">${cover ? `<img class="night-cover" src="${esc(cover)}" alt="">` : `<div class="ev-card-bg"></div>`}<div class="night-head-in"><span class="night-emoji">${esc(n.emojis || n.emoji || "🌆")}</span><div class="night-when">${esc(nightWhen(n))}</div><h3>${esc(n.title)}</h3></div></div>
     <div class="night-body">
     <div class="stops">${n.stops.map(x => `<div class="stop"><span class="t">${esc(x.time)}</span><span><b>${esc(x.name)}</b>${x.note ? `<small>${esc(x.note)}</small>` : ""}</span></div>`).join("")}</div>
@@ -3158,12 +3178,11 @@ function curateBody() {
   const fits = n => curFilter === "tonight" ? n.date === t : curFilter === "weekend" ? n.date >= wkFrom && n.date <= wkTo : (n.tags || []).includes(curFilter);
   const filtered = nights.filter(fits).sort((a, b) => ((b.src === curFilter) - (a.src === curFilter)) || (a.date + (a.start || "")).localeCompare(b.date + (b.start || "")));
   const all = filtered.length ? filtered : nights; let shown = S._curMore === curFilter ? all : all.slice(0, 4); const extra = all.length - shown.length;
-  wantCovers(shown);
   const want = S.route.q && S.route.q.night, picked = want && ((d && d.nights) || []).find(n => nightKey(n) === want);
   if (picked && !shown.includes(picked)) shown = [picked, ...shown];
   if (d) markCuratedSeen();
   const phaseText = { starting: "Warming up", searching: "Searching what's on and pairing places to eat", sorting: "Sorting the good ones" }[S._curPhase] || "Looking around";
-  const lead = !d && !S._curError ? `Give me a minute. ${phaseText} within ${myMiles()} miles of ${city}…` : S._curError ? "I couldn't look around just now (" + S._curError + "). Try again in a bit." : shown.length ? (filtered.length ? CURATE_LEADS[curFilter] : "Nothing tagged for that yet, so here's everything I found.") : "Nothing yet. Build your own and I'll go looking.";
+  const lead = !d && !S._curError ? `Give me a minute. ${phaseText} within ${myMiles()} miles of ${city}…` : S._curError ? "I couldn't look around just now (" + S._curError + "). Try again in a bit." : shown.length ? (filtered.length ? CURATE_LEADS[curFilter] : "Nothing tagged for that yet, so here's everything I found.") : S._curBuilding ? `Give me a minute. Looking around ${city} again…` : "Nothing yet. Build your own and I'll go looking.";
   return `<div class="section-head cur-head"><h2>${CURATE_LABEL}</h2>${milesSelect("curMiles")}</div>
     <div class="cur-locbar"><button type="button" class="cur-loc-city" id="curCityBtn" aria-label="Change city">📍 <span>${esc(city)}</span><i class="chev">›</i></button><button type="button" class="btn small near-me" id="nearMeBtn" aria-label="Use my location"><svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="6"/><circle cx="12" cy="12" r="1.6" fill="currentColor" stroke="none"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3"/></svg>Near me</button></div>${S.profile.cityGuess ? `<p class="muted sm cur-guess">Dot guessed your city from your phone number. Tap 📍 to change it.</p>` : ""}
   <div class="dot-say cur-dot ${curFilter === "late" ? "coral-say" : ""}">${curFilter === "late" && d ? coral("party", 48) : dot(d ? "happy" : "thinking", 48)}<div class="say-bubble">${curFilter === "late" && d ? "Coral's picks. The night doesn't have to end at 10. Tap one and Dot will set it up." : esc(lead)}<div class="cur-acts"><button type="button" class="btn small primary" id="curBuild">✨ Build me a night</button><button type="button" class="btn small" id="curAsk">💬 Ask Dot</button><button type="button" class="btn small" id="curBrowse">🔎 Browse ideas</button></div></div></div>
@@ -3171,7 +3190,7 @@ function curateBody() {
   ${!d && !S._curError ? `<div class="card empty compact">${dot("thinking", 64)}<p class="muted" style="margin:6px 0 0">Searching what's on, pairing dinners, checking the times. About half a minute the first time.</p></div>` : ""}
   ${S._curError ? `<div style="text-align:center;margin-bottom:12px"><button type="button" class="btn" id="curRetry">Try again</button></div>` : ""}
   ${crewCardHtml(curGroup())}${crewSavesHtml()}
-  <div id="nights">${shown.map((n, i) => nightCardHtml(n, "c" + i)).join("")}</div>
+  <div id="nights">${shown.map((n, i) => nightCardHtml(n, "c" + i, true)).join("")}</div>
   ${extra > 0 ? `<div style="text-align:center;margin:4px 0 12px"><button type="button" class="btn" id="curMore">More ideas (${extra})</button></div>` : ""}
   ${(() => { const b = builtStore().filter(n => !n.date || n.date >= todayStr()); S._recentState = S._recentState || { open: null }; return b.length ? `<details class="adv built-nights" ${S._builtOpen ? "open" : ""} id="builtNights"><summary>🕘 Recent builds (${b.length})</summary><div id="recentList">${nightListHtml(b, "s", S._recentState)}</div><div style="text-align:right"><button type="button" class="btn ghost small" id="clearBuilt">Clear</button></div></details>` : ""; })()}
   ${(() => { const ideas = savedIdeas(); return ideas.length ? `<details class="adv built-nights" ${S._ideasOpen ? "open" : ""} id="savedIdeas"><summary>⭐ Saved ideas (${ideas.length})</summary>${ideas.map((x, i) => ideaCardHtml(x, "v" + i, true)).join("")}</details>` : ""; })()}
@@ -3305,7 +3324,8 @@ function curateTab(on) {
   const picks = topPicks(3), seen = curSeen(), fresh = upcomingNights().filter(n => !seen.has(nightKey(n))).length;
   const cov = picks.map(coverUrl).filter(Boolean);
   const stack = cov.length ? `<span class="cur-stack" aria-hidden="true">${cov.length > 2 ? `<img class="s0" src="${esc(cov[1])}" alt="">` : ""}${cov.length > 1 ? `<img class="s1" src="${esc(cov[cov.length > 2 ? 2 : 1])}" alt="">` : ""}<span class="cur-front">${cov.map((u, i) => `<img src="${esc(u)}" alt="" style="animation-delay:${-i * 3}s${cov.length === 1 ? ";animation:none" : ""}">`).join("")}</span>${fresh && !on ? `<span class="cur-new">${fresh > 9 ? "9+" : fresh}</span>` : ""}</span>` : "";
-  return `<button class="tab tab-curate ${on ? "on" : ""} ${cov.length ? "has-picks" : ""}" data-go="#/curate" aria-label="${CURATE_LABEL}${fresh ? `, ${fresh} new pick${fresh > 1 ? "s" : ""}` : ""}">${stack}<span class="curate-lbl">${CURATE_LABEL}<i class="spark">✦</i></span>${fresh && !on && !cov.length ? `<span class="cur-new">${fresh > 9 ? "9+" : fresh}</span>` : ""}</button>`;
+  const need = picks.find(n => n.coverId && !coverUrl(n));   // the tab is on every page: it asks for its next missing picture (watchCovers sees data-want), one at a time
+  return `<button class="tab tab-curate ${on ? "on" : ""} ${cov.length ? "has-picks" : ""}" data-go="#/curate"${need ? ` data-want="${esc(need.coverId)}"` : ""} aria-label="${CURATE_LABEL}${fresh ? `, ${fresh} new pick${fresh > 1 ? "s" : ""}` : ""}">${stack}<span class="curate-lbl">${CURATE_LABEL}<i class="spark">✦</i></span>${fresh && !on && !cov.length ? `<span class="cur-new">${fresh > 9 ? "9+" : fresh}</span>` : ""}</button>`;
 }
 // "Today · 7 PM", "Tomorrow · 6:30 PM", "Sat · 8 PM" within the week, else "Oct 25 · 5 PM".
 function shortWhen(n) {
@@ -3322,11 +3342,10 @@ function curateTray(upcoming, first) {
   const t = todayStr(), dow = new Date().getDay(), weekendish = dow >= 4 || dow === 0;
   if (LS.get("friendlyTrayHidden2") === t) return "";
   const picks = topPicks(6); if (!picks.length) return needIdeaCard(upcoming);
-  wantCovers(picks.slice(0, 4));
   const label = !weekendish && picks[0].date === t ? "tonight" : weekendish && picks.every(n => (n.tags || []).includes("weekend")) ? "this weekend" : "the week ahead";
   return `<section class="cur-tray ${first ? "first" : ""}" aria-label="Dot's picks"><span class="ptr" aria-hidden="true"></span>
     <div class="cur-tray-head">${dot("thinking", 22)}<b>Dot's picks for ${label}</b><button type="button" class="link-btn" data-go="#/curate">See all</button><button type="button" class="tray-x" data-hide-tray="1" aria-label="Hide until tomorrow">✕</button></div>
-    <div class="cur-tray-row">${picks.map(n => `<button type="button" class="cur-pick" data-go="#/curate?night=${encodeURIComponent(nightKey(n))}">${coverUrl(n) ? `<img src="${esc(coverUrl(n))}" alt="" loading="lazy">` : `<span class="cp-emoji" aria-hidden="true">${esc([...String(n.emojis || n.emoji || "✨")].slice(0, 2).join(""))}</span>`}<span class="cp-txt"><b>${esc(n.title)}</b><span>${esc(shortWhen(n))}</span></span></button>`).join("")}</div></section>`;
+    <div class="cur-tray-row">${picks.map(n => `<button type="button" class="cur-pick" data-go="#/curate?night=${encodeURIComponent(nightKey(n))}"${!coverUrl(n) && n.coverId ? ` data-want="${esc(n.coverId)}"` : ""}>${coverUrl(n) ? `<img src="${esc(coverUrl(n))}" alt="" loading="lazy">` : `<span class="cp-emoji" aria-hidden="true">${esc([...String(n.emojis || n.emoji || "✨")].slice(0, 2).join(""))}</span>`}<span class="cp-txt"><b>${esc(n.title)}</b><span>${esc(shortWhen(n))}</span></span></button>`).join("")}</div></section>`;
 }
 function needIdeaCard(upcoming) {
   if (!window.Blip || isDemo()) return "";

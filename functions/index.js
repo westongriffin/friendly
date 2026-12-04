@@ -123,26 +123,43 @@ async function toCoverJpeg(buf) {
   return "data:image/jpeg;base64," + out.toString("base64");
 }
 
+// Curate's covers are saved 720px wide, so they are painted at the smallest size Google offers: 747 output tokens a
+// picture against 1,120 at the default (1K), a third off. Google's pages name that size two ways ("512" on Vertex,
+// "0.5K" in AI Studio), so the first small picture tries each name, then no size at all, and the answer is remembered.
+// A refused name is a 400 and costs nothing. 3.x models only: 2.5 has one fixed size.
+const SMALL_SIZES = ["512", "0.5K"]; let smallSize;   // undefined = not found out yet, "" = this endpoint takes neither name
 // Preferred generator: a Gemini image model on Vertex (as our own service account).
-async function geminiGenerate(prompt, { models = IMAGE_MODELS, aspect = "16:9" } = {}) {
+async function geminiGenerate(prompt, { models = IMAGE_MODELS, aspect = "16:9", small = false } = {}) {
   const token = (await (await gauth.getClient()).getAccessToken()).token;
   let lastErr, refusal = "";
   for (const { model, location } of models) {
     const url = `https://${vertexHost(location)}/v1/projects/${PROJECT}/locations/${location}/publishers/google/models/${model}:generateContent`;
-    const body = {
-      contents: [{ role: "user", parts: [{ text: prompt + FLAIR }] }],
-      generationConfig: { responseModalities: ["TEXT", "IMAGE"], imageConfig: { aspectRatio: aspect } },
-      safetySettings: IMAGE_SAFETY
-    };
-    try {
-      const r = await fetch(url, { method: "POST", headers: { Authorization: "Bearer " + token, "Content-Type": "application/json" }, body: JSON.stringify(body) });
-      if (!r.ok) throw new Error(model + " " + r.status + ": " + (await r.text()).slice(0, 160));
-      const j = await r.json();
-      const parts = (((j.candidates || [])[0] || {}).content || {}).parts || [];
-      const img = parts.find(p => p.inlineData && p.inlineData.data);
-      if (!img) { const why = imageRefusal(j); if (why) refusal = why; throw new Error(model + ": no image in response" + (why ? " (" + why + ")" : "")); }
-      return { image: await toCoverJpeg(Buffer.from(img.inlineData.data, "base64")), model };
-    } catch (e) { lastErr = e; logger.warn(e.message + ", trying next model"); }
+    const sized = small && /^gemini-3/.test(model), sizes = !sized ? [""] : smallSize === undefined ? [...SMALL_SIZES, ""] : [smallSize];
+    for (const size of sizes) {
+      const body = {
+        contents: [{ role: "user", parts: [{ text: prompt + FLAIR }] }],
+        generationConfig: { responseModalities: ["TEXT", "IMAGE"], imageConfig: size ? { aspectRatio: aspect, imageSize: size } : { aspectRatio: aspect } },
+        safetySettings: IMAGE_SAFETY
+      };
+      try {
+        const r = await fetch(url, { method: "POST", headers: { Authorization: "Bearer " + token, "Content-Type": "application/json" }, body: JSON.stringify(body) });
+        if (!r.ok) {
+          const said = (await r.text()).slice(0, 300);
+          // A 400 with a size on the request is taken as "not that name": the next name, then the plain request, is tried on this same model.
+          if (size && r.status === 400) { logger.warn(`${model} would not take image size "${size}": ${said.slice(0, 140)}`); lastErr = new Error(model + " 400: " + said.slice(0, 160)); continue; }
+          throw new Error(model + " " + r.status + ": " + said.slice(0, 160));
+        }
+        const j = await r.json();
+        const parts = (((j.candidates || [])[0] || {}).content || {}).parts || [];
+        const img = parts.find(p => p.inlineData && p.inlineData.data);
+        if (!img) { const why = imageRefusal(j); if (why) refusal = why; throw new Error(model + ": no image in response" + (why ? " (" + why + ")" : "")); }
+        const buf = Buffer.from(img.inlineData.data, "base64");
+        if (sized && smallSize === undefined) { smallSize = size; if (!size) logger.warn(model + ": no small image size was accepted; covers are painted at the default size"); }
+        // What was asked for and what came back (the bill counts the output tokens), so the size setting can be checked in the logs.
+        try { const md = await sharp(buf).metadata(); logger.info(`image: ${model} size ${size || "default"} gave ${md.width}x${md.height}, ${(j.usageMetadata || {}).candidatesTokenCount || "?"} output tokens`); } catch {}
+        return { image: await toCoverJpeg(buf), model };
+      } catch (e) { lastErr = e; logger.warn(e.message + ", trying next model"); break; }
+    }
   }
   if (refusal) lastErr.refusal = refusal;   // every model said no: tell the person why
   throw lastErr;
@@ -447,18 +464,39 @@ ${q}`;
 }
 // ---- Curate: Dot finds real things happening nearby (Gemini with Google Search grounding), pairs each
 //      with a place to eat and the logistics, and the app turns a pick into a plan, a poll, tickets or a table.
-//      curated/{cityKey} is rebuilt nightly for every city someone has set; "night" mode builds three on demand.
+//      curated/{cityKey} is refreshed nightly for every city someone opened in the last three days (Tonight and This
+//      weekend every night, the slower lists twice a week); "night" mode builds three on demand.
 const TAGS = ["weekend", "tonight", "date", "group", "cheap", "family", "late"];
 // The search tool sometimes loops on a broken call (empty answer) or apologizes instead of searching.
 // Try fast first, then with a little thinking, then once more with a bit more variety; each try has its own time limit.
-async function askGroundedReliably(prompt, maxTokens, onPhase, label) {
-  const tries = [{ thinking: 0, timeoutMs: 45000 }, { thinking: 1024, timeoutMs: 80000 }, { thinking: 1024, timeoutMs: 80000, temperature: 0.9 }];   // worst case ~3.5 min
+// Every try is paid for, failed or not. Someone waiting gets all three; the nightly run passes maxTries (it has
+// yesterday's picks to fall back on) and loose (an answer cut off part-way keeps its complete nights).
+async function askGroundedReliably(prompt, maxTokens, onPhase, label, { maxTries = 3, loose = 0 } = {}) {
+  const tries = [{ thinking: 0, timeoutMs: 45000 }, { thinking: 1024, timeoutMs: 80000 }, { thinking: 1024, timeoutMs: 80000, temperature: 0.9 }].slice(0, Math.max(1, maxTries));   // worst case ~3.5 min
   let last;
   for (let i = 0; i < tries.length; i++) {
-    try { return await askGrounded(prompt, maxTokens, i ? null : onPhase, tries[i].thinking, tries[i]); }
+    try { return await askGrounded(prompt, maxTokens, i ? null : onPhase, tries[i].thinking, { ...tries[i], label, tryNo: i + 1, loose }); }
     catch (err) { last = err; logger.warn(`${label} try ${i + 1} failed: ${err.message.slice(0, 100)}`); }
   }
   throw last;
+}
+// The answer is a JSON array. Strictly: the whole array parses, or nothing. With min set, an answer that was cut off at
+// the token cap (or has a stray character) still gives up the complete items before the break, when there are at least
+// that many: three good nights out of four beat paying for the whole search again.
+function answerArray(text, min = 0) {
+  const t = String(text || "").replace(/```json|```/g, ""), m = t.match(/\[[\s\S]*\]/);
+  if (m) { try { const v = JSON.parse(m[0]); if (Array.isArray(v)) return v; } catch (e) { if (!min) throw e; } }
+  const a = t.indexOf("["); if (!min || a < 0) return null;
+  const out = []; let depth = 0, start = -1, inStr = false, esc = false;
+  for (let i = a + 1; i < t.length; i++) {
+    const c = t[i];
+    if (inStr) { if (esc) esc = false; else if (c === "\\") esc = true; else if (c === '"') inStr = false; continue; }
+    if (c === '"') inStr = true;
+    else if (c === "{") { if (!depth) start = i; depth++; }
+    else if (c === "}") { if (!depth) break; depth--; if (!depth && start >= 0) { try { const o = JSON.parse(t.slice(start, i + 1)); if (o && typeof o === "object") out.push(o); } catch {} start = -1; } }
+    else if (c === "]" && !depth) break;
+  }
+  return out.length >= min ? out : null;
 }
 async function askGrounded(prompt, maxTokens = 6000, onPhase, thinking = 0, opts = {}) {
   const token = (await (await gauth.getClient()).getAccessToken()).token;
@@ -470,11 +508,14 @@ async function askGrounded(prompt, maxTokens = 6000, onPhase, thinking = 0, opts
   catch (e) { throw new Error(e.name === "AbortError" ? "the search took too long" : e.message); } finally { clearTimeout(timer); }
   if (!r.ok) throw new Error(PLAN_MODEL + " " + r.status + ": " + (await r.text()).slice(0, 160));
   const j = await r.json();
-  logger.info("grounded call took " + Math.round((Date.now() - t0) / 1000) + "s");
-  const text = ((((j.candidates || [])[0] || {}).content || {}).parts || []).map(p => p.text || "").join("");
+  const cand = (j.candidates || [])[0] || {}, use = j.usageMetadata || {}, finish = cand.finishReason || "?";
+  // How each search went and what it cost (the bill counts these tokens), so a failing first try can be explained from the logs.
+  logger.info(`grounded ${opts.label || "call"} try ${opts.tryNo || 1}: ${Math.round((Date.now() - t0) / 1000)}s, finish ${finish}, tokens in ${use.promptTokenCount || 0} out ${use.candidatesTokenCount || 0} thinking ${use.thoughtsTokenCount || 0}`);
+  const text = ((cand.content || {}).parts || []).map(p => p.text || "").join("");
   if (onPhase) await onPhase("sorting");
-  const m = text.replace(/```json|```/g, "").match(/\[[\s\S]*\]/); if (!m) throw new Error("no JSON in answer: " + text.slice(0, 80));
-  return JSON.parse(m[0]);
+  let arr; try { arr = answerArray(text, opts.loose || 0); } catch (e) { throw new Error(`answer did not parse (${finish}): ${e.message.slice(0, 50)}`); }
+  if (!arr) throw new Error(`no JSON in answer (${finish}): ` + text.slice(0, 60));
+  return arr;
 }
 const isUrl = u => /^https?:\/\//i.test(String(u || ""));
 // cut long text at a word boundary with an ellipsis instead of mid-word
@@ -520,8 +561,13 @@ const CURATE_KINDS = {
   // Coral's picks: the late ones
   late: () => `for late nights in the next 9 days: things that start at 9 PM or later or run past midnight (late-night food, live music, karaoke, comedy, dancing, a late show); nothing family-oriented`
 };
+// d.kinds: the lists to search this time (all of them when left out). d.nightly: the scheduled run, which does not pay
+// for retries (one try a list; Tonight gets a second, since yesterday's Tonight is no use). d.prev: the nights already
+// cached; the upcoming ones from any list that was not searched, or whose search failed, carry over.
+// Returns { nights, failed: [lists whose search failed], carried: how many nights carried over }.
 async function curateCity(d, onPhase) {
   const city = sv(d.city, 60); if (city.length < 2) throw new Error("no city");
+  const ALL = Object.keys(CURATE_KINDS), kinds = Array.isArray(d.kinds) && d.kinds.some(k => CURATE_KINDS[k]) ? ALL.filter(k => d.kinds.includes(k)) : ALL;
   const today = /^\d{4}-\d{2}-\d{2}$/.test(d.today || "") ? d.today : new Date().toISOString().slice(0, 10);
   const end = new Date(today + "T12:00:00Z"); end.setUTCDate(end.getUTCDate() + 9); const endStr = end.toISOString().slice(0, 10);
   const dow = new Date(today + "T12:00:00Z").getUTCDay(); const toFri = dow <= 5 ? 5 - dow : 6;
@@ -531,31 +577,40 @@ async function curateCity(d, onPhase) {
   const one = async kind => {
     const prompt = `You are Dot, the helper in Friendly, an app friends use to plan nights out. Using search, find real, specific things happening ${area} (today is ${today}, ${sv(d.weekday, 10)}; nothing after ${endStr}). Build exactly 4 different nights ${CURATE_KINDS[kind](weekendFrom, today)}. Each pairs one thing to do with one real place to eat or drink within a short walk or drive, with times that work in sequence. Make the 4 genuinely different (different neighborhoods or kinds of thing). Only things friends would actually want to go out for: skip civic and informational events (safety fairs, seminars, council meetings, workshops, expos for businesses). Include "${kind}" in every night's tags, plus any other tags that apply. Keep strings short; at most 3 stops per night; no markdown. ${nightShape}`;
     // Fast first; if the search tool answers with an apology, try again letting the model think (slower, far more reliable).
-    const raw = await askGroundedReliably(prompt, 2600, started ? null : (started = true, onPhase), "curate " + kind);
-    return raw.map(cleanNight).map(n => ({ ...n, src: kind, tags: [...new Set([kind, ...n.tags])] }));
+    const raw = await askGroundedReliably(prompt, 2600, started ? null : (started = true, onPhase), "curate " + kind, { maxTries: d.nightly ? (kind === "tonight" ? 2 : 1) : 3, loose: 2 });
+    const got = raw.map(cleanNight).filter(n => n.title && n.date >= today && n.date <= endStr && n.stops.length).map(n => ({ ...n, src: kind, tags: [...new Set([kind, ...n.tags])] }));
+    if (!got.length) throw new Error("nothing found");   // an empty or unusable answer is a failed search: the list keeps its saved nights and does not count toward a good full look (no extra paid try: this is outside the retry ladder)
+    return got;
   };
-  const results = await Promise.allSettled(Object.keys(CURATE_KINDS).map(one));
+  const results = await Promise.allSettled(kinds.map(one));
+  const okKinds = new Set(kinds.filter((k, i) => results[i].status === "fulfilled"));
+  // Carried over: upcoming nights from the lists not refreshed just now. They go behind the fresh ones, through the same
+  // duplicate check, so a night found again tonight is the fresh copy.
+  const carry = (Array.isArray(d.prev) ? d.prev : []).filter(n => n && CURATE_KINDS[n.src] && !okKinds.has(n.src) && Array.isArray(n.stops) && Array.isArray(n.tags));
   if (onPhase) await onPhase("sorting");
   // The same event often comes back from several searches under different names ("Oktoberfest at The Star",
   // "Frisco Oktoberfest Celebration"): collapse nights whose main event shares most of its words, keeping the first.
   const STOP = new Set(["the", "and", "at", "with", "for", "night", "dinner", "celebration", "annual", "event", ...city.toLowerCase().split(/[^a-z]+/)]);
   const toks = t => new Set(String(t || "").toLowerCase().replace(/[^a-z0-9 ]+/g, " ").split(/\s+/).filter(w => w.length > 2 && !STOP.has(w)));
   const jac = (a, b) => { if (!a.size || !b.size) return 0; let k = 0; a.forEach(w => { if (b.has(w)) k++; }); return k / (a.size + b.size - k); };
-  const kept = [];
-  for (const r of results) if (r.status === "fulfilled") for (const n of r.value) {
+  const kept = []; let carried = 0;
+  for (const [n, old] of [...results.flatMap(r => r.status === "fulfilled" ? r.value.map(n => [n, false]) : []), ...carry.map(n => [n, true])]) {
     if (!n.title || !n.date || n.date < today || n.date > endStr || !n.stops.length) continue;
     const main = (n.stops.find(x => x.kind === "do") || n.stops[0]).name;
     const mt = toks(main), tt = toks(n.title);
-    const dup = kept.find(k => jac(k._mt, mt) >= 0.5 || (k.date === n.date && jac(k._tt, tt) >= 0.6));
-    if (dup) { dup.tags = [...new Set([...dup.tags, ...n.tags])]; continue; }
-    kept.push({ ...n, _mt: mt, _tt: tt });
+    // A carried night merges into another at the same venue only when it is the same day: Saturday's saved pick is not
+    // swallowed by tonight's fresh one at the same place.
+    const dup = kept.find(k => (jac(k._mt, mt) >= 0.5 && (!old || k.date === n.date)) || (k.date === n.date && jac(k._tt, tt) >= 0.6));
+    // Found by a slower list too: file it there, so it carries over on the nights only Tonight and This weekend are searched.
+    if (dup) { dup.tags = [...new Set([...dup.tags, ...n.tags])]; if (QUICK_KINDS.includes(dup.src) && !QUICK_KINDS.includes(n.src)) dup.src = n.src; continue; }
+    kept.push({ ...n, _mt: mt, _tt: tt }); if (old) carried++;
   }
   const byKey = new Map(kept.map((n, i) => { const { _mt, _tt, ...clean } = n; return [i, clean]; }));
-  const failed = results.filter(r => r.status === "rejected").map(r => r.reason && r.reason.message);
-  if (failed.length) logger.warn("curate: " + failed.length + " of 6 searches failed for " + city + ": " + failed.join(" | ").slice(0, 300));
+  const failedKinds = kinds.filter(k => !okKinds.has(k)), failed = results.filter(r => r.status === "rejected").map(r => r.reason && r.reason.message);
+  if (failed.length) logger.warn("curate: " + failed.length + " of " + kinds.length + " searches failed for " + city + " (" + failedKinds.join(", ") + "): " + failed.join(" | ").slice(0, 300));
   const nights = [...byKey.values()].slice(0, 30);
   if (!nights.length) throw new Error(failed[0] || "nothing found");
-  return nights;
+  return { nights, failed: failedKinds, carried: Math.min(carried, nights.length) };
 }
 const cityKeyOf = c => String(c || "").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 60);
 // How far out to look. 25 miles is the default and keeps the plain city key; the others get their own cache ("frisco-tx--10mi").
@@ -674,12 +729,37 @@ async function fetchTickets(city, miles) {
     return { id: e.id, title: sv(e.name, 90), date: e.dates.start.localDate, time: (e.dates.start.localTime || "").slice(0, 5), venue: sv(v.name, 80), address: [v.address && v.address.line1, v.city && v.city.name].filter(Boolean).join(", "), lat: v.location ? +v.location.latitude : null, lng: v.location ? +v.location.longitude : null, min: pr.min != null ? Math.round(pr.min) : 0, max: pr.max != null ? Math.round(pr.max) : 0, url: e.url, img: img ? img.url : "", genre: sv(GENRE_NOISE.test(gn) ? (cls.segment || {}).name : gn, 30), seg: sv((cls.segment || {}).name, 30), status: ((e.dates || {}).status || {}).code || "" };
   }).slice(0, 40);
 }
-async function buildAndCacheCity(city, tz, today, weekday, onPhase, miles) {
-  const raw = await curateCity({ city, tz, today, weekday, miles }, onPhase);
+// Someone opening a city gets everything searched afresh (opts left out). The nightly run (opts.nightly) searches
+// Tonight and This weekend every night and the five slower lists (date night, groups, under $40, family, late night)
+// on Sundays and Thursdays; those look nine days ahead, so in between their upcoming nights carry over. (Sunday, not
+// Monday: Sunday evening "This weekend" turns to the coming one, and Sunday's look reaches past it; the quick days are
+// then Monday to Wednesday and Friday, Saturday.) A city whose last full look is more than three and a half days old,
+// or mostly failed, gets a full one whatever the day: a failed Thursday is made up on Friday, a failed Sunday on Monday.
+const QUICK_KINDS = ["tonight", "weekend"], FULL_DAYS = /^(Sunday|Thursday)$/, FULL_EVERY = 3.5 * 864e5;
+async function buildAndCacheCity(city, tz, today, weekday, onPhase, miles, opts = {}) {
+  const ref = db.doc("curated/" + curatedKey(city, miles)), ALL = Object.keys(CURATE_KINDS);
+  let prev = null; if (opts.nightly) { try { const s = await ref.get(); prev = s.exists ? s.data() : null; } catch {} }
+  const had = prev && (prev.v || 1) >= 4 && Array.isArray(prev.nights) && prev.nights.length ? prev.nights : null;
+  const full = !opts.nightly || !had || FULL_DAYS.test(weekday || "") || Date.now() - (prev.fullAt || 0) > FULL_EVERY;
+  const out = await curateCity({ city, tz, today, weekday, miles, kinds: full ? ALL : QUICK_KINDS, nightly: !!opts.nightly, prev: had || [] }, onPhase);
   if (onPhase) await onPhase("checking");
-  const [nights, tickets] = await Promise.all([attachFacts(raw, city), fetchTickets(city, miles).catch(err => { logger.warn("tickets: " + err.message); return []; })]);
-  await db.doc("curated/" + curatedKey(city, miles)).set({ city, miles: milesOf(miles), nights, tickets, updatedAt: Date.now(), forDate: today, v: 4 });
+  const [nights, tickets] = await Promise.all([attachFacts(out.nights, city), fetchTickets(city, miles).catch(err => { logger.warn("tickets: " + err.message); return []; })]);
+  // A full look counts as one only if the slower lists mostly came back; otherwise tomorrow tries them all again.
+  const fullOk = full && out.failed.filter(k => !QUICK_KINDS.includes(k)).length <= 1;
+  // Merged, not replaced: the cover bookkeeping on this doc (which covers exist, today's paint count, the painter's
+  // lease) outlives a rebuild. Replacing it restarted the daily paint count every night and could let two painters run.
+  await ref.set({ city, miles: milesOf(miles), nights, tickets, updatedAt: Date.now(), forDate: today, v: 4, ...(fullOk ? { fullAt: Date.now() } : {}) }, { merge: true });
+  if (opts.nightly) logger.info(`curate nightly: ${curatedKey(city, miles)} ${full ? "full" : "quick"} look, ${nights.length} nights (${out.carried} carried over)${out.failed.length ? ", failed: " + out.failed.join(", ") : ""}`);
   return nights;
+}
+// Someone opened a city whose nights looked stale to their phone. If the city was in fact built in the last day
+// (the nightly run did it, another phone asked a moment ago, or this phone judged from an old saved copy or a wrong
+// clock), hand those back instead of searching again. The same 26 hours the app calls fresh (app.js ensureCurated).
+const BUILT_RECENTLY = 26 * 36e5;
+async function freshOrBuild(city, tz, today, weekday, onPhase, miles) {
+  try { const s = await db.doc("curated/" + curatedKey(city, miles)).get(), c = s.exists ? s.data() : null;
+    if (c && (c.v || 1) >= 4 && Array.isArray(c.nights) && c.nights.length && Date.now() - (c.updatedAt || 0) < BUILT_RECENTLY) { logger.info("curate-city: " + curatedKey(city, miles) + " was built " + Math.round((Date.now() - c.updatedAt) / 6e4) + " min ago, reused"); return c.nights; } } catch {}
+  return buildAndCacheCity(city, tz, today, weekday, onPhase, miles);
 }
 // Dot as concierge: a short back-and-forth that ends in three real options, and "book the second one at 7".
 async function findPlaces(d) {
@@ -779,13 +859,13 @@ async function paintWanted(ref, cityKey, t0) {
     const prompt = `${n.scene || n.title}, ${n.title || ""}. ${CURATE_STYLES[h % CURATE_STYLES.length]}, ${light}, real people and real places, natural true-to-life colors, not a cartoon`;
     let image = null;
     for (let a = 0; a < 4 && !image; a++) {
-      try { image = (await geminiGenerate(prompt)).image; }
+      try { image = (await geminiGenerate(prompt, { small: true })).image; }
       catch (err) { if (!/ 429/.test(err.message) || Date.now() - t0 > 400e3) { logger.warn("cover failed: " + err.message.slice(0, 120)); break; } await new Promise(r => setTimeout(r, 10e3 * 2 ** a + Math.random() * 5e3)); }
     }
     if (!image) continue;
     try { image = await shrink(image); } catch (e3) {}
     await COVERS().doc(id).set({ image, title: n.title, city: cityKey, createdAt: Date.now(), lastUsedAt: Date.now() }); have.add(id); painted++;
-    await ref.update({ paints: FieldValue.increment(1), paintDay: today }).catch(() => {});
+    await ref.update({ paints: used + painted, paintDay: today }).catch(() => {});   // today's count, written outright: adding one to yesterday's total made a new day start near its cap
     await publishCovers(ref, { ...after, paints: used + painted }, have);
   }
   if (painted) logger.info(`covers: painted ${painted} for ${cityKey}`);
@@ -796,7 +876,10 @@ async function paintWithLease(ref, cityKey) {
   const t0 = Date.now();
   const got = await db.runTransaction(async t => { const d = await t.get(ref); if (!d.exists || (d.get("paintingUntil") || 0) > t0) return false; t.update(ref, { paintingUntil: t0 + 540e3 }); return true; });
   if (!got) return;
-  try { await paintWanted(ref, cityKey, t0); } finally { await ref.update({ paintingUntil: 0 }).catch(() => {}); }
+  // Round again while the last pass painted something, or more covers were asked for during it (someone scrolling
+  // through Curate): they are picked up now instead of waiting for the sweep. The daily cap still applies to every pass.
+  const asked = async () => { try { return ((await db.doc("coverWants/" + cityKey).get()).get("ids") || []).join(); } catch { return ""; } };
+  try { for (let pass = 0; pass < 5 && Date.now() - t0 < 400e3; pass++) { const was = await asked(); if (!(await paintWanted(ref, cityKey, t0)) && (await asked()) === was) break; } } finally { await ref.update({ paintingUntil: 0 }).catch(() => {}); }
 }
 exports.onCuratedWritten = onDocumentWritten({ document: "curated/{cityKey}", region: "us-central1", timeoutSeconds: 540, memory: "1GiB" }, async e => {
   const after = e.data && e.data.after && e.data.after.exists ? e.data.after.data() : null; if (!after) return;
@@ -808,7 +891,8 @@ exports.onCuratedWritten = onDocumentWritten({ document: "curated/{cityKey}", re
 exports.onCoverWant = onDocumentWritten({ document: "coverWants/{cityKey}", region: "us-central1", timeoutSeconds: 540, memory: "1GiB" }, async e => {
   const after = e.data && e.data.after && e.data.after.exists ? e.data.after.data() : null; if (!after) return;
   const ids = (after.ids || []).filter(x => typeof x === "string" && /^[a-f0-9]{12}$/.test(x));
-  if (ids.length > WANT_KEEP) { await e.data.after.ref.set({ ids: ids.slice(-WANT_KEEP) }, { merge: true }); return; }   // trimmed; this write comes back around
+  // Over the limit: remove only the overflow this event saw. (Writing the trimmed list outright could wipe ids added a moment later, now that the app asks a card or two at a time.) The write this makes comes back around.
+  if (ids.length > WANT_KEEP) { const keep = new Set(ids.slice(-WANT_KEEP)), drop = (after.ids || []).filter(x => !keep.has(x)); if (drop.length) { await e.data.after.ref.update({ ids: FieldValue.arrayRemove(...drop) }); return; } }
   const before = e.data.before && e.data.before.exists ? (e.data.before.get("ids") || []) : [];
   if (before.length && ids.every(id => before.includes(id)) && ids.length === before.length) return;   // nothing new asked for
   await paintWithLease(db.doc("curated/" + e.params.cityKey), e.params.cityKey);
@@ -830,9 +914,13 @@ exports.curateCover = onRequest({ region: "us-central1", invoker: "public", memo
   if (!m) { res.set("Cache-Control", "public, max-age=60").status(404).end(); return; }
   res.set("Content-Type", m[1]).set("Cache-Control", "public, max-age=2592000, immutable").send(Buffer.from(m[2], "base64"));
 });
+const CITY_IDLE_DAYS = 3;
 exports.curateNightly = onSchedule({ schedule: "30 3 * * *", timeZone: "America/Chicago", timeoutSeconds: 540, memory: "512MiB" }, async () => {
   const cities = await db.collection("curateCities").get();
-  const cutoff = Date.now() - 14 * 864e5;   // the app stamps seenAt when someone opens Curate or the picks tray in that city
+  // The app stamps seenAt when someone opens Home or Curate in that city. A city nobody has opened for three days is
+  // left alone; whoever comes back to it gets a fresh look when they open the app (the app asks for one when its
+  // copy is more than a day old).
+  const cutoff = Date.now() - CITY_IDLE_DAYS * 864e5;
   let built = 0, skipped = 0;
   for (const doc of cities.docs) {
     const c = doc.data(); if (!c.city || Math.max(c.seenAt || 0, c.updatedAt || 0) < cutoff) { skipped++; continue; } built++;
@@ -840,10 +928,10 @@ exports.curateNightly = onSchedule({ schedule: "30 3 * * *", timeZone: "America/
       const tz = c.tz || "America/Chicago";
       const now = new Date(); const fmt = new Intl.DateTimeFormat("en-CA", { timeZone: tz, year: "numeric", month: "2-digit", day: "2-digit" });
       const today = fmt.format(now); const weekday = new Intl.DateTimeFormat("en-US", { timeZone: tz, weekday: "long" }).format(now);
-      await buildAndCacheCity(c.city, tz, today, weekday, null, c.miles);
+      await buildAndCacheCity(c.city, tz, today, weekday, null, c.miles, { nightly: true });
     } catch (err) { logger.warn("curate failed for " + c.city + ": " + err.message); }
   }
-  logger.info(`curateNightly: built ${built} cities, skipped ${skipped} nobody opened in two weeks`);
+  logger.info(`curateNightly: built ${built} cities, skipped ${skipped} nobody opened in ${CITY_IDLE_DAYS} days`);
   const stale = await COVERS().where("lastUsedAt", "<", Date.now() - 60 * 864e5).limit(200).get();
   await Promise.all(stale.docs.map(d => d.ref.delete().catch(() => {})));
   if (stale.size) logger.info(`curateNightly: dropped ${stale.size} covers unused for 60 days`);
@@ -855,7 +943,7 @@ exports.onPlanRequest = onDocumentCreated({ document: "planRequests/{id}", regio
   const ref = e.data.ref;
   try {
     const data = d.mode === "expense" ? await draftExpense(d) : d.mode === "edit" ? await draftEdit(d) : d.mode === "ask" ? await answerQuestion(d)
-      : d.mode === "curate-city" ? { nights: await buildAndCacheCity(sv(d.city, 60), sv(d.tz, 40), d.today, d.weekday, phase => ref.update({ phase }).catch(() => {}), d.miles) }
+      : d.mode === "curate-city" ? { nights: await freshOrBuild(sv(d.city, 60), sv(d.tz, 40), d.today, d.weekday, phase => ref.update({ phase }).catch(() => {}), d.miles) }
       : d.mode === "night" ? { nights: await buildNight({ ...d, onPhase: phase => ref.update({ phase }).catch(() => {}) }) }
       : d.mode === "ideas" ? { ideas: await buildIdeas({ ...d, onPhase: phase => ref.update({ phase }).catch(() => {}) }) }
       : d.mode === "find" ? await findPlaces({ ...d, onPhase: phase => ref.update({ phase }).catch(() => {}) })
